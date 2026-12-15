@@ -61,6 +61,7 @@ concurrency:
 
 env:
   SOURCE_REPO: woodchen-ink/czlai
+  # 只有旧标签（桌面端还是 Wails 版）用；Tauri 版的工具链由源码根 rust-toolchain.toml 钉住
   WAILS_VERSION: v2.16.0
 
 jobs:
@@ -140,9 +141,24 @@ jobs:
           # 不把 token 留在 .git/config 里，后续步骤用不到它
           persist-credentials: false
 
+      # 桌面端有两种源码形态，按源码里有没有 desktop/src-tauri/Cargo.toml 分路：
+      #   有 -> Tauri 版（Rust），无 -> 旧的 Wails 版（Go）；Tauri 版合入之前打的标签重跑 / 补发时仍要能出包。
+      # 两条路径的资产名、安装器形态、签名公证都相同（Tauri 版安装器沿用 Wails 版的安装目录、程序名与卸载键，
+      # Wails 版用户经自动更新直接覆盖安装）
+      - name: 判断桌面端源码形态
+        id: desk
+        shell: bash
+        run: |
+          if [ -f src/desktop/src-tauri/Cargo.toml ]; then
+            echo "kind=tauri" >> "$GITHUB_OUTPUT"; echo "桌面端：Tauri"
+          else
+            echo "kind=wails" >> "$GITHUB_OUTPUT"; echo "桌面端：Wails"
+          fi
+
       - uses: ./.github/actions/prepare
         with:
           version: ${{ needs.resolve.outputs.version }}
+          desktop: ${{ steps.desk.outputs.kind }}
           wails-version: ${{ env.WAILS_VERSION }}
 
       - name: 安装 NSIS
@@ -174,11 +190,71 @@ jobs:
           makensis /VERSION
           if ($LASTEXITCODE -ne 0) { throw "NSIS verification failed (exit $LASTEXITCODE)" }
 
-      - name: 测试
+      # ---- Tauri 路径 ----
+      # 工具链由源码根 rust-toolchain.toml 钉住：在 src/ 下运行 rustup 会自动识别并安装
+      - name: 安装 Rust 工具链
+        if: steps.desk.outputs.kind == 'tauri'
+        shell: bash
+        working-directory: src
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+
+      # 只缓存依赖下载，不缓存 target（构建产物里有源码路径与符号）
+      - uses: actions/cache@v6
+        if: steps.desk.outputs.kind == 'tauri'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-desktop-${{ runner.os }}-${{ hashFiles('src/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-desktop-${{ runner.os }}-
+
+      # 编译输出写进临时文件、失败时只打印错误位置与说明：rustc 报错带源码片段（`12 |     ...`），本仓库日志公开
+      - name: 测试（Tauri）
+        if: steps.desk.outputs.kind == 'tauri'
+        shell: pwsh
+        working-directory: src/desktop/src-tauri
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'desktop-test.log'
+          cargo test --locked *> $log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $log | Where-Object { $_ -notmatch '^\s*[0-9]*\s*\|' } |
+              Where-Object { $_ -match 'error|FAILED|panicked|-->|test result' } | Select-Object -First 60
+            Write-Output "::error::桌面端测试失败"
+            exit 1
+          }
+          Get-Content $log | Select-String 'test result'
+          exit 0
+
+      - name: 编译并打安装包（Tauri）
+        if: steps.desk.outputs.kind == 'tauri'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'desktop-build.log'
+          $failed = $false
+          try { & ./src/desktop/build-tauri.ps1 $env:VERSION -SkipWeb *> $log } catch { $failed = $true; Write-Output "build-tauri: $($_.Exception.Message)" }
+          if ($failed -or -not (Test-Path src/desktop/build/bin/CZLAI-windows-amd64-installer.exe)) {
+            Get-Content $log | Where-Object { $_ -notmatch '^\s*[0-9]*\s*\|' } |
+              Where-Object { $_ -match 'error|failed|-->' } | Select-Object -First 60
+            Write-Output "::error::桌面端编译失败"
+            exit 1
+          }
+          Get-Content $log | Select-String 'Finished|CZLAI'
+          # 只以上面的判断为准，不让脚本里某条探测命令的退出码被 Actions 当成失败
+          exit 0
+
+      # ---- Wails 路径（旧标签）----
+      - name: 测试（Wails）
+        if: steps.desk.outputs.kind == 'wails'
         working-directory: src/desktop
         run: go test ./...
 
-      - name: 编译并打安装包
+      - name: 编译并打安装包（Wails）
+        if: steps.desk.outputs.kind == 'wails'
         shell: pwsh
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -207,12 +283,75 @@ jobs:
           path: src
           persist-credentials: false
 
+      # 桌面端有两种源码形态，按源码里有没有 desktop/src-tauri/Cargo.toml 分路：
+      #   有 -> Tauri 版（Rust），无 -> 旧的 Wails 版（Go）；Tauri 版合入之前打的标签重跑 / 补发时仍要能出包。
+      # 两条路径的资产名、安装器形态、签名公证都相同（Tauri 版安装器沿用 Wails 版的安装目录、程序名与卸载键，
+      # Wails 版用户经自动更新直接覆盖安装）
+      - name: 判断桌面端源码形态
+        id: desk
+        shell: bash
+        run: |
+          if [ -f src/desktop/src-tauri/Cargo.toml ]; then
+            echo "kind=tauri" >> "$GITHUB_OUTPUT"; echo "桌面端：Tauri"
+          else
+            echo "kind=wails" >> "$GITHUB_OUTPUT"; echo "桌面端：Wails"
+          fi
+
       - uses: ./.github/actions/prepare
         with:
           version: ${{ needs.resolve.outputs.version }}
+          desktop: ${{ steps.desk.outputs.kind }}
           wails-version: ${{ env.WAILS_VERSION }}
 
-      - name: 编译
+      # ---- Tauri 路径 ----
+      # 工具链由源码根 rust-toolchain.toml 钉住：在 src/ 下运行 rustup 会自动识别并安装
+      - name: 安装 Rust 工具链
+        if: steps.desk.outputs.kind == 'tauri'
+        shell: bash
+        working-directory: src
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+
+      # 只缓存依赖下载，不缓存 target（构建产物里有源码路径与符号）
+      - uses: actions/cache@v6
+        if: steps.desk.outputs.kind == 'tauri'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-desktop-${{ runner.os }}-${{ hashFiles('src/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-desktop-${{ runner.os }}-
+
+      # tauri-cli 从 crates.io 源码编译（只缓存它的依赖下载，不缓存编译产物），版本与本地构建同为 2.x
+      - name: 安装 tauri-cli
+        if: steps.desk.outputs.kind == 'tauri'
+        working-directory: src
+        run: cargo install tauri-cli --version '^2' --locked --quiet
+
+      # build-tauri.sh 出 universal（arm64 + x86_64）.app，先 ad-hoc 签名打出 zip；这里把 .app 解回 build/bin，
+      # 交给下面与 Wails 版共用的签名 / 公证步骤重新签名并打正式的 dmg 与 zip。输出写临时文件，失败只打印错误位置
+      - name: 编译（Tauri）
+        if: steps.desk.outputs.kind == 'tauri'
+        working-directory: src/desktop
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          log="$RUNNER_TEMP/desktop-build.log"
+          if ! bash ./build-tauri.sh "$VERSION" --skip-web >"$log" 2>&1; then
+            grep -vE '^\s*[0-9]*\s*\|' "$log" | grep -iE 'error|failed|-->' | head -n 60
+            echo "::error::桌面端编译失败"
+            exit 1
+          fi
+          grep -E 'Finished|Architectures in the fat file|CZLAI-darwin' "$log" || true
+          cd build/bin
+          ditto -x -k CZLAI-darwin-universal.zip .
+          rm -f CZLAI-darwin-universal.zip CZLAI-darwin-universal.dmg
+          ls -d *.app
+
+      - name: 编译（Wails）
+        if: steps.desk.outputs.kind == 'wails'
         working-directory: src/desktop
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
