@@ -220,8 +220,11 @@ jobs:
           $log = Join-Path $env:RUNNER_TEMP 'desktop-test.log'
           cargo test --locked *> $log
           if ($LASTEXITCODE -ne 0) {
-            Get-Content $log | Where-Object { $_ -notmatch '^\s*[0-9]*\s*\|' } |
-              Where-Object { $_ -match 'error|FAILED|panicked|-->|test result' } | Select-Object -First 60
+            # 去掉编译进度行与源码片段（`12 |     ...`、`   |  ^^^`），先给报错行，再给最后 40 行
+            $lines = Get-Content $log | Where-Object { $_ -notmatch '^\s*(Compiling|Checking|Downloaded|Downloading|Fresh|Running|Doc-tests) ' -and $_ -notmatch '^\s*[0-9]*\s*\|' }
+            $lines | Where-Object { $_ -match '^(error|warning: build failed)|error\[E|^\s*-->|panicked|FAILED|Exception|失败' } | Select-Object -First 60
+            Write-Output '---- 输出末尾 ----'
+            $lines | Select-Object -Last 40
             Write-Output "::error::桌面端测试失败"
             exit 1
           }
@@ -235,11 +238,17 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'desktop-build.log'
-          $failed = $false
-          try { & ./src/desktop/build-tauri.ps1 $env:VERSION -SkipWeb *> $log } catch { $failed = $true; Write-Output "build-tauri: $($_.Exception.Message)" }
-          if ($failed -or -not (Test-Path src/desktop/build/bin/CZLAI-windows-amd64-installer.exe)) {
-            Get-Content $log | Where-Object { $_ -notmatch '^\s*[0-9]*\s*\|' } |
-              Where-Object { $_ -match 'error|failed|-->' } | Select-Object -First 60
+          # 在子进程里跑：build-tauri.ps1 开头 Set-Location 到 desktop/，用 & 调用会改掉本步骤的当前目录
+          $installer = Join-Path $env:GITHUB_WORKSPACE 'src/desktop/build/bin/CZLAI-windows-amd64-installer.exe'
+          pwsh -NoProfile -File ./src/desktop/build-tauri.ps1 $env:VERSION -SkipWeb *> $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0 -or -not (Test-Path $installer)) {
+            Write-Output "build-tauri.ps1 exit $code"
+            # 去掉编译进度行与源码片段（`12 |     ...`、`   |  ^^^`），先给报错行，再给最后 40 行
+            $lines = Get-Content $log | Where-Object { $_ -notmatch '^\s*(Compiling|Checking|Downloaded|Downloading|Fresh|Running|Doc-tests) ' -and $_ -notmatch '^\s*[0-9]*\s*\|' }
+            $lines | Where-Object { $_ -match '^(error|warning: build failed)|error\[E|^\s*-->|panicked|FAILED|Exception|失败' } | Select-Object -First 60
+            Write-Output '---- 输出末尾 ----'
+            $lines | Select-Object -Last 40
             Write-Output "::error::桌面端编译失败"
             exit 1
           }
@@ -340,7 +349,11 @@ jobs:
         run: |
           log="$RUNNER_TEMP/desktop-build.log"
           if ! bash ./build-tauri.sh "$VERSION" --skip-web >"$log" 2>&1; then
-            grep -vE '^\s*[0-9]*\s*\|' "$log" | grep -iE 'error|failed|-->' | head -n 60
+            # 去掉编译进度行与源码片段（`12 |     ...`、`   |  ^^^`），先给报错行，再给最后 40 行
+            grep -vE '^\s*(Compiling|Checking|Downloaded|Downloading|Fresh|Running) |^\s*[0-9]*\s*\|' "$log" > "$log.f" || true
+            grep -E '^(error|warning: build failed)|error\[E|^\s*-->|panicked|失败|找不到|没找到' "$log.f" | head -n 60 || true
+            echo '---- 输出末尾 ----'
+            tail -n 40 "$log.f"
             echo "::error::桌面端编译失败"
             exit 1
           fi
