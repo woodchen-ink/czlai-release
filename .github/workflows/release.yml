@@ -363,21 +363,69 @@ jobs:
           fi
           grep -E 'modules transformed|built in' "$log" || true
 
+      # 移动端核心有两种源码形态，按源码里有没有 core-rs/Cargo.toml 分路：
+      #   有 -> Rust 版（UniFFI + cargo-ndk），走下面 Rust 的几步
+      #   无 -> 旧的 Go 版（gomobile），走 Go 的几步；源码 main 合并 Rust 版之前打的 tag 仍要能出包
+      # 两条路径最后都交给同一个 build.sh，签名与打包步骤共用
+      - name: 判断移动端核心类型
+        id: core
+        shell: bash
+        run: |
+          if [ -f src/mobile/core-rs/Cargo.toml ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "移动端核心：Rust"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "移动端核心：Go / gomobile"
+          fi
+
       - uses: actions/setup-go@v7
+        if: steps.core.outputs.rust != 'true'
         with:
           go-version-file: src/mobile/core/go.mod
           cache: false
 
       - name: 定位 Go module 缓存目录
+        if: steps.core.outputs.rust != 'true'
         id: gomod
         shell: bash
         run: echo "dir=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v6
+        if: steps.core.outputs.rust != 'true'
         with:
           path: ${{ steps.gomod.outputs.dir }}
           key: gomod-android-${{ hashFiles('src/mobile/core/go.sum') }}
           restore-keys: gomod-android-
+
+      # ---- Rust 路径 ----
+      # 工具链由源码根 rust-toolchain.toml 钉住：在 src/ 下运行 rustup 会自动识别并安装，
+      # 目标也在 src/ 下加，这样加到的是钉住的那个工具链
+      - name: 安装 Rust 工具链与 Android 目标
+        if: steps.core.outputs.rust == 'true'
+        shell: bash
+        working-directory: src
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustc --version
+          cargo --version
+
+      # 用预编译二进制安装，避免每次源码编译 cargo-ndk
+      - uses: taiki-e/install-action@v2
+        if: steps.core.outputs.rust == 'true'
+        with:
+          tool: cargo-ndk
+
+      # 只缓存依赖下载，不缓存 target
+      - uses: actions/cache@v6
+        if: steps.core.outputs.rust == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-android-${{ hashFiles('src/mobile/core-rs/Cargo.lock', 'src/mobile/core-rs/bindgen/Cargo.lock') }}
+          restore-keys: cargo-android-
 
       - uses: actions/setup-java@v5
         with:
@@ -393,12 +441,19 @@ jobs:
           key: gradle-${{ hashFiles('src/mobile/android/**/*.gradle.kts', 'src/mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-
 
-      - name: 测试 core
+      - name: 测试 core (Go)
+        if: steps.core.outputs.rust != 'true'
         working-directory: src/mobile/core
         run: go test ./...
 
-      # gomobile 版本取 core 的 go.mod（tools.go 钉住），NDK 用 runner 预装的最新版
+      - name: 测试 core (Rust)
+        if: steps.core.outputs.rust == 'true'
+        working-directory: src/mobile/core-rs
+        run: cargo test
+
+      # Go 路径：gomobile 版本取 core 的 go.mod（tools.go 钉住）；两条路径的 NDK 都用 runner 预装的最新版
       - name: 安装 gomobile
+        if: steps.core.outputs.rust != 'true'
         working-directory: src/mobile/core
         run: |
           go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
