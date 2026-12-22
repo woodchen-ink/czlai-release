@@ -176,7 +176,7 @@ jobs:
         with:
           name: remote
           path: |
-            src/desktop/remote-bin/czlai-remote-*.gz
+            src/desktop/remote-bin/czlai-remote-*.zst
             src/desktop/remote-bin/SHA256SUMS
           if-no-files-found: error
           # 只给本次的 Windows / macOS job 用
@@ -436,7 +436,7 @@ jobs:
             echo "::error::桌面端编译失败"
             exit 1
           fi
-          grep -E 'Finished|Architectures in the fat file|CZLAI-darwin' "$log" || true
+          grep -E 'Finished|Architectures in the fat file|CZLAI-darwin|内置远端辅助程序' "$log" || true
           cd build/bin
           ditto -x -k CZLAI-darwin-universal.zip .
           rm -f CZLAI-darwin-universal.zip CZLAI-darwin-universal.dmg
