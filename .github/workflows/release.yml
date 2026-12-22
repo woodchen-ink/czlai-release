@@ -1,4 +1,6 @@
 # 编译与发布 CZL AI 客户端（Windows 安装包 + macOS dmg / zip + Android apk）。
+# 桌面端安装包里内置远端辅助程序 czlai-remote（Linux x86_64 / arm64，项目文件夹在 SSH 远程主机上时由桌面端放到主机上）：
+# 先在 remote job 里编出来，再交给 Windows / macOS 两个 job 嵌进二进制。
 #
 # 源码在私有仓库 woodchen-ink/czlai，编译放在这个公开仓库里跑：公开仓库的 Actions 不计分钟数，
 # 而私有仓库的 Windows runner 按 2 倍、macOS runner 按 10 倍计费。
@@ -125,8 +127,63 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "ref=$ref sha=$sha version=$version publish=$publish prerelease=$prerelease"
 
-  windows:
+  # 远端辅助程序 czlai-remote：编出 Linux x86_64 / arm64 两个静态产物（desktop/build-remote.sh，在 docker 里编），
+  # 交给 Windows / macOS 两个 job 内置进安装包。源码里没有这个脚本的旧标签跳过，安装包照旧不带它。
+  # 产物经 artifact 传递：它是随公开安装包分发的可执行文件，不是「只允许上传最终安装包」要防的源码或带符号的中间产物
+  remote:
     needs: resolve
+    runs-on: ubuntu-latest
+    outputs:
+      has: ${{ steps.check.outputs.has }}
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: 判断源码里有没有远端辅助程序
+        id: check
+        run: |
+          if [ -f src/desktop/build-remote.sh ]; then
+            echo "has=true" >> "$GITHUB_OUTPUT"; echo "远端辅助程序：有"
+          else
+            echo "has=false" >> "$GITHUB_OUTPUT"; echo "远端辅助程序：无（旧标签）"
+          fi
+
+      # 编译输出写进临时文件、失败时只打印错误位置与说明：rustc 报错带源码片段，本仓库日志公开
+      - name: 编译远端辅助程序
+        if: steps.check.outputs.has == 'true'
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          log="$RUNNER_TEMP/remote-build.log"
+          if ! bash src/desktop/build-remote.sh "$VERSION" >"$log" 2>&1; then
+            grep -vE '^\s*(Compiling|Checking|Downloaded|Downloading|Fresh|Running) |^\s*[0-9]*\s*\|' "$log" > "$log.f" || true
+            grep -E '^(error|warning: build failed)|error\[E|^\s*-->|panicked|失败|找不到|没有编出' "$log.f" | head -n 60 || true
+            echo '---- 输出末尾 ----'
+            tail -n 40 "$log.f"
+            echo "::error::远端辅助程序编译失败"
+            exit 1
+          fi
+          grep -E '字节|czlai-remote-' "$log" || true
+
+      - uses: actions/upload-artifact@v7
+        if: steps.check.outputs.has == 'true'
+        with:
+          name: remote
+          path: |
+            src/desktop/remote-bin/czlai-remote-*.gz
+            src/desktop/remote-bin/SHA256SUMS
+          if-no-files-found: error
+          # 只给本次的 Windows / macOS job 用
+          retention-days: 1
+
+  windows:
+    needs: [resolve, remote]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -140,6 +197,13 @@ jobs:
           path: src
           # 不把 token 留在 .git/config 里，后续步骤用不到它
           persist-credentials: false
+
+      # 远端辅助程序放进 desktop/remote-bin：编译时 build.rs 按 SHA256SUMS 核对后嵌进桌面端二进制
+      - uses: actions/download-artifact@v8
+        if: needs.remote.outputs.has == 'true'
+        with:
+          name: remote
+          path: src/desktop/remote-bin
 
       # 桌面端有两种源码形态，按源码里有没有 desktop/src-tauri/Cargo.toml 分路：
       #   有 -> Tauri 版（Rust），无 -> 旧的 Wails 版（Go）；Tauri 版合入之前打的标签重跑 / 补发时仍要能出包。
@@ -236,11 +300,15 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          HAS_REMOTE: ${{ needs.remote.outputs.has }}
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'desktop-build.log'
           # 在子进程里跑：build-tauri.ps1 开头 Set-Location 到 desktop/，用 & 调用会改掉本步骤的当前目录
           $installer = Join-Path $env:GITHUB_WORKSPACE 'src/desktop/build/bin/CZLAI-windows-amd64-installer.exe'
-          pwsh -NoProfile -File ./src/desktop/build-tauri.ps1 $env:VERSION -SkipWeb *> $log
+          # 源码带远端辅助程序时必须内置成功：缺了宁可构建失败，也不发一个「有入口却连不上」的包
+          $extra = @()
+          if ($env:HAS_REMOTE -eq 'true') { $extra += '-RequireRemote' }
+          pwsh -NoProfile -File ./src/desktop/build-tauri.ps1 $env:VERSION -SkipWeb @extra *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0 -or -not (Test-Path $installer)) {
             Write-Output "build-tauri.ps1 exit $code"
@@ -278,7 +346,7 @@ jobs:
           retention-days: 1
 
   macos:
-    needs: resolve
+    needs: [resolve, remote]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -291,6 +359,13 @@ jobs:
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           path: src
           persist-credentials: false
+
+      # 远端辅助程序放进 desktop/remote-bin：编译时 build.rs 按 SHA256SUMS 核对后嵌进桌面端二进制
+      - uses: actions/download-artifact@v8
+        if: needs.remote.outputs.has == 'true'
+        with:
+          name: remote
+          path: src/desktop/remote-bin
 
       # 桌面端有两种源码形态，按源码里有没有 desktop/src-tauri/Cargo.toml 分路：
       #   有 -> Tauri 版（Rust），无 -> 旧的 Wails 版（Go）；Tauri 版合入之前打的标签重跑 / 补发时仍要能出包。
@@ -346,9 +421,13 @@ jobs:
         working-directory: src/desktop
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          HAS_REMOTE: ${{ needs.remote.outputs.has }}
         run: |
           log="$RUNNER_TEMP/desktop-build.log"
-          if ! bash ./build-tauri.sh "$VERSION" --skip-web >"$log" 2>&1; then
+          # 源码带远端辅助程序时必须内置成功（同 Windows）
+          extra=()
+          [ "$HAS_REMOTE" = "true" ] && extra+=(--require-remote)
+          if ! bash ./build-tauri.sh "$VERSION" --skip-web "${extra[@]}" >"$log" 2>&1; then
             # 去掉编译进度行与源码片段（`12 |     ...`、`   |  ^^^`），先给报错行，再给最后 40 行
             grep -vE '^\s*(Compiling|Checking|Downloaded|Downloading|Fresh|Running) |^\s*[0-9]*\s*\|' "$log" > "$log.f" || true
             grep -E '^(error|warning: build failed)|error\[E|^\s*-->|panicked|失败|找不到|没找到' "$log.f" | head -n 60 || true
