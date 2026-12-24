@@ -396,9 +396,9 @@ jobs:
   macos:
     needs: [resolve, web, remote]
     # 用 arm64 机器：同一份代码在 Intel 机器（macos-26-intel）上编译要 50 分钟以上，arm64 约 23 分钟。
-    # arm64 偶尔因容量不足排不到（15 分钟没分到就被取消），遇到时重跑本次运行，不换回 Intel
+    # arm64 常因容量不足排不到（15 分钟没分到就被 GitHub 取消），那时由下面的 macos-intel 接手，步骤完全相同
     runs-on: macos-latest
-    steps:
+    steps: &macos_steps
       - name: 拉取源码
         uses: actions/checkout@v7
         with:
@@ -619,6 +619,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # arm64 机器没排到（macos 被取消、整次运行没被人取消）时才跑：换 Intel 机器出同一个 universal 包，慢但排得到。
+  # macos 真的编译失败（failure）不接手，免得同一个错误再花一小时
+  macos-intel:
+    needs: [resolve, web, remote, macos]
+    if: ${{ !cancelled() && needs.macos.result == 'cancelled' && needs.remote.result == 'success' && needs.web.result == 'success' }}
+    runs-on: macos-26-intel
+    steps: *macos_steps
+
   android:
     needs: [resolve, web]
     runs-on: ubuntu-latest
@@ -706,8 +714,12 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: [resolve, windows, macos, android]
-    if: needs.resolve.outputs.publish == 'true'
+    needs: [resolve, windows, macos, macos-intel, android]
+    # macOS 包来自 macos 或接手的 macos-intel，二者成功其一即可
+    if: >-
+      ${{ !cancelled() && needs.resolve.outputs.publish == 'true'
+      && needs.windows.result == 'success' && needs.android.result == 'success'
+      && (needs.macos.result == 'success' || needs.macos-intel.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
