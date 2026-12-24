@@ -347,7 +347,9 @@ jobs:
 
   macos:
     needs: [resolve, remote]
-    runs-on: macos-latest
+    # 用 Intel 机器：arm64 的 macos-latest 常因容量不足排不到（15 分钟没分到就被取消，整次发布跟着失败）。
+    # 出的是 universal 包，与机器芯片无关；系统版本与 macos-latest 一致
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v7
 
