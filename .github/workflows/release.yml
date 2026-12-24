@@ -179,10 +179,20 @@ jobs:
 
   # 远端辅助程序 czlai-remote：编出 Linux x86_64 / arm64 两个静态产物（desktop/build-remote.sh，在 docker 里编），
   # 交给 Windows / macOS 两个 job 内置进安装包。源码里没有这个脚本的旧标签跳过，安装包照旧不带它。
+  # 两个架构各用一台同架构的机器并行编：都是原生编译，不用装交叉编译工具（原先一台机器先后编两份，arm64 走 zig 交叉，要 11–17 分钟，
+  # 而 Windows / macOS 都得等它）。
   # 产物经 artifact 传递：它是随公开安装包分发的可执行文件，不是「只允许上传最终安装包」要防的源码或带符号的中间产物
   remote:
     needs: resolve
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     outputs:
       has: ${{ steps.check.outputs.has }}
     steps:
@@ -209,9 +219,11 @@ jobs:
         if: steps.check.outputs.has == 'true'
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
+          [ "$(uname -m)" = "$ARCH" ] || { echo "::error::机器架构 $(uname -m) 与要编的 $ARCH 不一致"; exit 1; }
           log="$RUNNER_TEMP/remote-build.log"
-          if ! bash src/desktop/build-remote.sh "$VERSION" >"$log" 2>&1; then
+          if ! bash src/desktop/build-remote.sh "$VERSION" --only "$ARCH" >"$log" 2>&1; then
             grep -vE '^\s*(Compiling|Checking|Downloaded|Downloading|Fresh|Running) |^\s*[0-9]*\s*\|' "$log" > "$log.f" || true
             grep -E '^(error|warning: build failed)|error\[E|^\s*-->|panicked|失败|找不到|没有编出' "$log.f" | head -n 60 || true
             echo '---- 输出末尾 ----'
@@ -220,14 +232,16 @@ jobs:
             exit 1
           fi
           grep -E '字节|czlai-remote-' "$log" || true
+          # 每个架构各出一份清单，桌面端 job 里再拼成一份 SHA256SUMS
+          mv src/desktop/remote-bin/SHA256SUMS "src/desktop/remote-bin/SHA256SUMS.$ARCH"
 
       - uses: actions/upload-artifact@v7
         if: steps.check.outputs.has == 'true'
         with:
-          name: remote
+          name: remote-${{ matrix.arch }}
           path: |
-            src/desktop/remote-bin/czlai-remote-*.zst
-            src/desktop/remote-bin/SHA256SUMS
+            src/desktop/remote-bin/czlai-remote-${{ matrix.arch }}.zst
+            src/desktop/remote-bin/SHA256SUMS.${{ matrix.arch }}
           if-no-files-found: error
           # 只给本次的 Windows / macOS job 用
           retention-days: 1
@@ -246,12 +260,23 @@ jobs:
           # 不把 token 留在 .git/config 里，后续步骤用不到它
           persist-credentials: false
 
-      # 远端辅助程序放进 desktop/remote-bin：编译时 build.rs 按 SHA256SUMS 核对后嵌进桌面端二进制
+      # 远端辅助程序放进 desktop/remote-bin（两个架构各一份 artifact，清单拼成一份 SHA256SUMS）：
+      # 编译时 build.rs 按 SHA256SUMS 核对后嵌进桌面端二进制
       - uses: actions/download-artifact@v8
         if: needs.remote.outputs.has == 'true'
         with:
-          name: remote
+          pattern: remote-*
+          merge-multiple: true
           path: src/desktop/remote-bin
+
+      - name: 合并远端辅助程序清单
+        if: needs.remote.outputs.has == 'true'
+        shell: bash
+        working-directory: src/desktop/remote-bin
+        run: |
+          cat SHA256SUMS.x86_64 SHA256SUMS.aarch64 > SHA256SUMS
+          rm -f SHA256SUMS.x86_64 SHA256SUMS.aarch64
+          ls czlai-remote-x86_64.zst czlai-remote-aarch64.zst
 
       # 内嵌前端：取 web job 的产物放进 desktop/frontend/dist。不打包 showcase（妙绘模板缩略图，运行时按需从站点取）
       # 与 splash（iOS 启动图），与 desktop/build-tauri.ps1 / build-tauri.sh 保持一致
@@ -383,12 +408,23 @@ jobs:
           path: src
           persist-credentials: false
 
-      # 远端辅助程序放进 desktop/remote-bin：编译时 build.rs 按 SHA256SUMS 核对后嵌进桌面端二进制
+      # 远端辅助程序放进 desktop/remote-bin（两个架构各一份 artifact，清单拼成一份 SHA256SUMS）：
+      # 编译时 build.rs 按 SHA256SUMS 核对后嵌进桌面端二进制
       - uses: actions/download-artifact@v8
         if: needs.remote.outputs.has == 'true'
         with:
-          name: remote
+          pattern: remote-*
+          merge-multiple: true
           path: src/desktop/remote-bin
+
+      - name: 合并远端辅助程序清单
+        if: needs.remote.outputs.has == 'true'
+        shell: bash
+        working-directory: src/desktop/remote-bin
+        run: |
+          cat SHA256SUMS.x86_64 SHA256SUMS.aarch64 > SHA256SUMS
+          rm -f SHA256SUMS.x86_64 SHA256SUMS.aarch64
+          ls czlai-remote-x86_64.zst czlai-remote-aarch64.zst
 
       # 内嵌前端：取 web job 的产物放进 desktop/frontend/dist。不打包 showcase（妙绘模板缩略图，运行时按需从站点取）
       # 与 splash（iOS 启动图），与 desktop/build-tauri.ps1 / build-tauri.sh 保持一致
