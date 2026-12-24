@@ -370,9 +370,9 @@ jobs:
 
   macos:
     needs: [resolve, web, remote]
-    # 用 Intel 机器：arm64 的 macos-latest 常因容量不足排不到（15 分钟没分到就被取消，整次发布跟着失败）。
-    # 出的是 universal 包，与机器芯片无关；系统版本与 macos-latest 一致
-    runs-on: macos-26-intel
+    # 用 arm64 机器：同一份代码在 Intel 机器（macos-26-intel）上编译要 50 分钟以上，arm64 约 23 分钟。
+    # arm64 偶尔因容量不足排不到（15 分钟没分到就被取消），遇到时重跑本次运行，不换回 Intel
+    runs-on: macos-latest
     steps:
       - name: 拉取源码
         uses: actions/checkout@v7
