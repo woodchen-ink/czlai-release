@@ -619,11 +619,40 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # arm64 机器没排到（macos 被取消、整次运行没被人取消）时才跑：换 Intel 机器出同一个 universal 包，慢但排得到。
-  # macos 真的编译失败（failure）不接手，免得同一个错误再花一小时
-  macos-intel:
+  # macos 没成功时判断是不是 arm64 机器没排到。不能在 macos-intel 的 if 里直接看结果：没分到机器的任务界面上显示
+  # cancelled，但 `!cancelled() && needs.macos.result == 'cancelled'` 不成立（2026-12-31 v2026.12.48 两次都没接手）。
+  # 改看 GitHub 给该任务留的记录：没排到、人工取消、编译失败三者的记录不同
+  macos-check:
     needs: [resolve, web, remote, macos]
-    if: ${{ !cancelled() && needs.macos.result == 'cancelled' && needs.remote.result == 'success' && needs.web.result == 'success' }}
+    if: ${{ always() && needs.macos.result != 'success' && needs.remote.result == 'success' && needs.web.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+    outputs:
+      no_runner: ${{ steps.check.outputs.no_runner }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "macos") | .id')
+          notes=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '.[].message')
+          no_runner=false
+          case "$notes" in *"not acquired by Runner"*) no_runner=true ;; esac
+          echo "macos job $job: no_runner=$no_runner"
+          echo "no_runner=$no_runner" >> "$GITHUB_OUTPUT"
+
+  # arm64 机器没排到时换 Intel 机器出同一个 universal 包，慢但排得到。
+  # macos 真的编译失败或整次运行被人取消时不接手，免得同一个错误再花一小时
+  macos-intel:
+    needs: [resolve, web, remote, macos, macos-check]
+    if: ${{ always() && needs.macos-check.outputs.no_runner == 'true' }}
     runs-on: macos-26-intel
     steps: *macos_steps
 
@@ -715,9 +744,10 @@ jobs:
 
   publish:
     needs: [resolve, windows, macos, macos-intel, android]
-    # macOS 包来自 macos 或接手的 macos-intel，二者成功其一即可
+    # macOS 包来自 macos 或接手的 macos-intel，二者成功其一即可。用 always() 而不是 !cancelled()：macos 没排到机器时
+    # 后者可能不成立（见 macos-check）；三个平台都要求 success，中途取消不会走到这里
     if: >-
-      ${{ !cancelled() && needs.resolve.outputs.publish == 'true'
+      ${{ always() && needs.resolve.outputs.publish == 'true'
       && needs.windows.result == 'success' && needs.android.result == 'success'
       && (needs.macos.result == 'success' || needs.macos-intel.result == 'success') }}
     runs-on: ubuntu-latest
